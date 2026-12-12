@@ -78,3 +78,21 @@ Chay `python3 -m unittest discover -s tests -v`; can `openpyxl` va `fpdf2` de
 chay kiem thu Excel/PDF. `tests/cms_http_smoke.py` va job `cms-integration`
 trong workflow kiem tra CMS that, can Ubuntu 24.04, PostgreSQL va cac goi CMS.
 Khong suy ra rang kiem thu nay da thanh cong chi vi tep workflow ton tai.
+
+### Van hanh cham va luu bang chung
+
+Bridge tu het han bai bi treo sau 300 giay (tuy chinh bang `--grade-timeout`),
+ghi 0 diem kem ly do va chuyen tep lien quan vao `Submit/Logs/Archive`.
+Log mo coi cung duoc luu tai day, can kiem tra thuong xuyen. Neu Themis tra log
+rat muon sau khi da het han va bai tiep theo cung SBD/bai da duoc gui, ten log
+khong chua ID CMS nen khong the phan biet chac chan: hay kiem tra thu cong cac
+truong hop het han truoc khi su dung ket qua.
+
+Dong bo de thi dat do chinh xac diem ky thi va bai thi thanh 2 chu so thap phan.
+Cong cu xuat CSV tu choi xuat khi con bai cho cham; chi dung `--allow-pending`
+neu chap nhan bang diem chua hoan chinh.
+
+Proctor gioi han moi anh JPEG 1 MiB, moi may mot anh moi 5 giay va thu muc
+bang chung 1 GiB (anh cu nhat se bi xoa). Co the dieu chinh voi
+`--image-interval` (giay) va `--evidence-limit-mb`. Lich su canh bao JSONL
+khong bi xoay vong va can duoc quan ly dung luong rieng.

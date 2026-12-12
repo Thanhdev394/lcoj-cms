@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import select
+import signal
 import time
 import tomllib
 import uuid
@@ -37,8 +38,10 @@ def setup_db(connection):
         cur.execute('''CREATE TABLE IF NOT EXISTS lcoj_dispatch (
             submission_id integer PRIMARY KEY REFERENCES submissions(id),
             username text NOT NULL, task_name text NOT NULL, ext text NOT NULL,
-            state text NOT NULL, archive_name text)''')
-        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS lcoj_dispatch_pair ON lcoj_dispatch (username, task_name) WHERE state <> 'done'")
+            state text NOT NULL, archive_name text, created_at timestamptz NOT NULL DEFAULT now())''')
+        cur.execute("ALTER TABLE lcoj_dispatch ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now()")
+        cur.execute('DROP INDEX IF EXISTS lcoj_dispatch_pair')
+        cur.execute("CREATE UNIQUE INDEX lcoj_dispatch_pair ON lcoj_dispatch (lower(username), lower(task_name)) WHERE state NOT IN ('done', 'expired')")
         cur.execute('''CREATE OR REPLACE FUNCTION lcoj_notify_submission() RETURNS trigger AS $$
             BEGIN PERFORM pg_notify('new_submission', NEW.id::text); RETURN NEW; END;
             $$ LANGUAGE plpgsql''')
@@ -131,6 +134,23 @@ def store_result(submission_id, body):
         session.commit()
 
 
+
+def deliver_file(submit, name, data):
+    tmpdir = submit.parent / '.bridge_tmp'
+    retry(tmpdir.mkdir, parents=True, exist_ok=True)
+    temp = tmpdir / (uuid.uuid4().hex + '.part')
+    try:
+        def write_temp():
+            with temp.open('wb') as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+        retry(write_temp)
+        retry(os.replace, temp, submit / name)
+    finally:
+        if temp.exists():
+            retry(temp.unlink)
+
 def scan_submissions(connection, submit, cacher):
     from cms.db import SessionGen, Submission
     with connection.cursor() as cur:
@@ -152,7 +172,7 @@ def scan_submissions(connection, submit, cacher):
                 continue
             name = filename(user, task, ext)
             with connection.cursor() as cur:
-                cur.execute('SELECT 1 FROM lcoj_dispatch WHERE submission_id=%s OR (username=%s AND task_name=%s AND state<>%s)', (sub.id, user, task, 'done'))
+                cur.execute("SELECT 1 FROM lcoj_dispatch WHERE submission_id=%s OR (lower(username)=lower(%s) AND lower(task_name)=lower(%s) AND state NOT IN ('done','expired'))", (sub.id, user, task))
                 if cur.fetchone():
                     continue
                 # Never overwrite files that may belong to an earlier/manual submission.
@@ -161,14 +181,7 @@ def scan_submissions(connection, submit, cacher):
                 digest = next(iter(sub.files.values())).digest
                 data = cacher.get_file_content(digest)
                 cur.execute("INSERT INTO lcoj_dispatch (submission_id,username,task_name,ext,state) VALUES (%s,%s,%s,%s,'preparing')", (sub.id, user, task, ext))
-                temp = submit / ('.tmp_' + uuid.uuid4().hex + '_' + name)
-                def write_temp():
-                    with temp.open('wb') as f:
-                        f.write(data)
-                        f.flush()
-                        os.fsync(f.fileno())
-                retry(write_temp)
-                retry(os.replace, temp, submit / name)
+                deliver_file(submit, name, data)
                 cur.execute("UPDATE lcoj_dispatch SET state='waiting' WHERE submission_id=%s", (sub.id,))
                 LOG.info('Submitted CMS submission %s to Themis', sub.id)
 
@@ -217,13 +230,67 @@ def scan_logs(connection, submit, observations, config_file):
             LOG.exception('Failed to process log for submission %s; retaining it for retry', sid)
 
 
+
+def archive_file(path, archive):
+    if path.exists():
+        retry(archive.mkdir, parents=True, exist_ok=True)
+        target = archive / (datetime.utcnow().strftime('%Y%m%dT%H%M%S%f_') + uuid.uuid4().hex + '_' + path.name)
+        retry(os.replace, path, target)
+        return target
+    return None
+
+
+def expire_stale(connection, submit, timeout, config_file, observations=None):
+    """Release timed-out dispatches only after recording and archiving evidence."""
+    with connection.cursor() as cur:
+        cur.execute("SELECT submission_id, username, task_name, ext, created_at < now() - (%s * interval '1 second') FROM lcoj_dispatch WHERE state IN ('preparing','waiting')", (timeout,))
+        rows = cur.fetchall()
+    for sid, user, task, ext, timed_out in rows:
+        try:
+            name = filename(user, task, ext)
+            log = submit / 'Logs' / (name + '.log')
+            error = False
+            if observations is not None and log.exists():
+                observed = observations.get(str(log))
+                if observed and time.monotonic() - observed[1] >= 0.5 and log.stat().st_size == observed[0]:
+                    body = decode_log(retry(log.read_bytes))
+                    error = bool(re.search(r'^\s*(?:error|lỗi|loi)\s*[:\-]', body, re.I | re.M))
+            if not timed_out and not error:
+                continue
+            reason = 'Themis reported an error' if error else 'Themis grading timed out after %s seconds' % timeout
+            note = 'Diem: 0\n%s; submission expired.' % reason
+            store_result(sid, note)
+            ranking_push(sid, config_file)
+            archive = submit / 'Logs' / 'Archive'
+            archive_file(submit / name, archive)
+            archive_file(submit / 'Logs' / (name + '.log'), archive)
+            with connection.cursor() as cur:
+                cur.execute("UPDATE lcoj_dispatch SET state='expired' WHERE submission_id=%s", (sid,))
+            LOG.warning('Expired submission %s: %s', sid, reason)
+        except Exception:
+            LOG.exception('Could not expire submission %s; will retry', sid)
+
+
+def archive_orphan_logs(connection, submit):
+    logs = submit / 'Logs'
+    with connection.cursor() as cur:
+        cur.execute("SELECT username, task_name, ext FROM lcoj_dispatch WHERE state IN ('preparing','waiting','complete')")
+        active = {(filename(user, task, ext) + '.log').lower() for user, task, ext in cur.fetchall()}
+    for path in logs.glob('*.log'):
+        if path.name.lower() not in active:
+            archive_file(path, logs / 'Archive')
+            LOG.warning('Archived orphan log %s', path.name)
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--themis-dir', type=Path, default=Path('/mnt/d/PhongThi/Themis'))
     p.add_argument('--poll-interval', type=float, default=1.0)
     p.add_argument('--once', action='store_true')
+    p.add_argument('--grade-timeout', type=float, default=300)
     p.add_argument('--ranking-config', type=Path, default=Path('/opt/cms-run/etc/cms_ranking.toml'))
     args = p.parse_args()
+    if args.grade_timeout <= 0:
+        p.error('--grade-timeout must be positive')
     if args.poll_interval <= 0:
         p.error('--poll-interval must be positive')
     logging.basicConfig(level=logging.INFO)
@@ -235,12 +302,19 @@ def main():
     cacher = FileCacher()
     connection = custom_psycopg2_connection()
     connection.autocommit = True
+    stopping = False
+    def stop(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+    signal.signal(signal.SIGTERM, stop)
     try:
         setup_db(connection)
         observations = {}
-        while True:
+        while not stopping:
             try:
                 scan_logs(connection, args.themis_dir / 'Submit', observations, args.ranking_config)
+                expire_stale(connection, args.themis_dir / 'Submit', args.grade_timeout, args.ranking_config, observations)
+                archive_orphan_logs(connection, args.themis_dir / 'Submit')
                 scan_submissions(connection, args.themis_dir / 'Submit', cacher)
                 if args.once:
                     break
@@ -254,7 +328,7 @@ def main():
                 if args.once:
                     raise
                 connection.close()
-                while True:
+                while not stopping:
                     time.sleep(min(args.poll_interval, 2.0))
                     try:
                         connection = custom_psycopg2_connection()
