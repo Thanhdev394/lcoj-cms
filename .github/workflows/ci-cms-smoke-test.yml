@@ -53,17 +53,37 @@ jobs:
           s.merge_cells('A1:B1'); s['A1'] = 'School'
           s.merge_cells('A2:B2'); s['A2'] = 'Danh sach'
           s.append(['Ho dem', 'Ten'])
-          for i in range(5): s.append(['Nguy\u1ec5n V\u0103n', 'An ' + str(i)])
+          for name in ['An', 'Binh', 'Chi', 'Dung', 'Thi An']:
+              s.append(['Nguy\u1ec5n V\u0103n', name])
           w.save('/tmp/roster.xlsx')
           PY2
           sudo /opt/cms-run/bin/python /opt/lcoj-cms/teacher-tools/gen_accounts.py --list /tmp/roster.xlsx --server-url http://127.0.0.1:8888 --csv-out /tmp/accounts.csv --pdf-out /tmp/accounts.pdf
+          sudo cp /tmp/accounts.csv /tmp/accounts-first.csv
+          sudo /opt/cms-run/bin/python /opt/lcoj-cms/teacher-tools/gen_accounts.py --list /tmp/roster.xlsx --server-url http://127.0.0.1:8888 --csv-out /tmp/accounts.csv --pdf-out /tmp/accounts.pdf
           sudo /opt/cms-run/bin/python - <<'PY2'
+          import csv
           from pathlib import Path
-          from cms.db import SessionGen, Task, User
+          from cms.db import SessionGen, Task, User, Participation
+          from cmscommon.crypto import validate_password
+          with open('/tmp/accounts.csv', encoding='utf-8-sig', newline='') as f:
+              passwords = {row['username']: row['password'] for row in csv.DictReader(f)}
+          with open('/tmp/accounts-first.csv', encoding='utf-8-sig', newline='') as f:
+              old_passwords = {row['username']: row['password'] for row in csv.DictReader(f)}
           with SessionGen() as session:
               task = session.query(Task).filter_by(name='BAI1').one()
               assert task.active_dataset.task_type_parameters[1] == ['BAI1.INP', 'BAI1.OUT']
-              assert session.query(User).filter(User.username.in_(['TS01','TS02','TS03','TS04','TS05'])).count() == 5
+              users = session.query(User).filter(User.username.in_(['TS01','TS02','TS03','TS04','TS05'])).all()
+              assert len(users) == 5
+              assert session.query(Participation).filter(Participation.user_id.in_([u.id for u in users])).count() == 5
+              for user in users:
+                  assert isinstance(user.password, str) and user.password.startswith('bcrypt:')
+                  assert validate_password(user.password, passwords[user.username])
+                  if old_passwords[user.username] != passwords[user.username]:
+                      assert not validate_password(user.password, old_passwords[user.username])
+                  assert user.first_name == 'Nguy\u1ec5n V\u0103n'
+              by_username = {user.username: user for user in users}
+              assert by_username['TS01'].last_name == 'An'
+              assert by_username['TS05'].last_name == 'Thi An'
           data = Path('/tmp/accounts.pdf').read_bytes()
           assert data.startswith(b'%PDF-') and len(data) > 1000
           PY2

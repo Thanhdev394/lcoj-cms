@@ -48,9 +48,16 @@ def read_roster(path, prefix):
         return ' '.join(str(row[i]).split()) if i is not None and i < len(row) and row[i] is not None else ''
     result = []
     for row in rows:
-        full = get(row, 'full') or ' '.join(x for x in (get(row, 'family'), get(row, 'given')) if x)
+        if indexes['family'] is not None and indexes['given'] is not None:
+            first, last = get(row, 'family'), get(row, 'given')
+        else:
+            full = get(row, 'full')
+            parts = full.rsplit(' ', 1)
+            first, last = (parts[0], parts[1]) if len(parts) == 2 else ('', full)
+        full = ' '.join(part for part in (first, last) if part)
         if full:
-            result.append({'name': full, 'username': get(row, 'username')})
+            result.append({'name': full, 'first_name': first, 'last_name': last,
+                           'username': get(row, 'username')})
     width = max(2, len(str(len(result))))
     for i, row in enumerate(result, 1):
         row['username'] = row['username'] or (prefix + str(i).zfill(width))
@@ -106,14 +113,25 @@ def save_cms(rows, contest_id):
             contest.main_group = group
         for row in rows:
             user = session.query(User).filter_by(username=row['username']).one_or_none()
-            name = row['name'].rsplit(' ', 1)
-            first, last = (name[0], name[1]) if len(name) == 2 else ('', name[0])
+            first, last = row['first_name'], row['last_name']
+            # CMS stores a hash string in a column; assigning plaintext does not
+            # hash it. Set it before add/flush, as the CMS constructor's callable
+            # default would otherwise be sent to PostgreSQL.
+            stored_password = hash_password(str(row['password']))
+            if not isinstance(stored_password, str):
+                raise TypeError('CMS password hash must be a string')
             if user is None:
                 user = User(username=row['username'], first_name=first, last_name=last)
+                user.password = stored_password
+                if not isinstance(user.password, str):
+                    raise TypeError('CMS user password must be a string')
                 session.add(user)
                 session.flush()
-            user.first_name, user.last_name = first, last
-            user.password = hash_password(row['password'])
+            else:
+                user.first_name, user.last_name = first, last
+                user.password = stored_password
+                if not isinstance(user.password, str):
+                    raise TypeError('CMS user password must be a string')
             part = session.query(Participation).filter_by(user_id=user.id, contest_id=contest_id).one_or_none()
             if part is None:
                 session.add(Participation(user=user, contest=contest, group=group))
@@ -138,7 +156,9 @@ def main():
         if args.count < 1:
             p.error('--count must be positive')
         width = max(2, len(str(args.count)))
-        rows = [{'name': args.prefix + str(i).zfill(width), 'username': args.prefix + str(i).zfill(width)} for i in range(1, args.count + 1)]
+        rows = [{'name': args.prefix + str(i).zfill(width), 'first_name': '',
+                 'last_name': args.prefix + str(i).zfill(width),
+                 'username': args.prefix + str(i).zfill(width)} for i in range(1, args.count + 1)]
     else:
         rows = read_roster(args.list, args.prefix)
     validate(rows)
@@ -150,7 +170,7 @@ def main():
     fd = os.open(args.csv_out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     os.fchmod(fd, 0o600)
     with os.fdopen(fd, 'w', newline='', encoding='utf-8-sig') as f:
-        writer = csv.DictWriter(f, fieldnames=['username', 'name', 'password'])
+        writer = csv.DictWriter(f, fieldnames=['username', 'name', 'password'], extrasaction='ignore')
         writer.writeheader()
         writer.writerows(rows)
     write_pdf(rows, title, args.server_url, args.pdf_out)
