@@ -32,6 +32,9 @@ def main():
             session.add(group)
             session.flush()
             contest.main_group = group
+        contest.score_precision = 2
+        for existing_task in contest.tasks:
+            existing_task.score_precision = 2
         for folder in folders:
             name = folder.name
             task = session.query(Task).filter_by(name=name).one_or_none()
@@ -43,6 +46,7 @@ def main():
                 session.flush()
             task.title = name
             task.score_mode = 'max'
+            task.score_precision = 2
             dataset = task.active_dataset
             if dataset is None:
                 dataset = Dataset(task=task, description='Themis', task_type='Batch',

@@ -55,3 +55,29 @@ class ExportTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class PendingTest(unittest.TestCase):
+    def test_pending_refused_before_file_creation_and_override(self):
+        task = types.SimpleNamespace(name='A', num=0, id=1)
+        contest = types.SimpleNamespace(tasks=[task])
+        sub = types.SimpleNamespace(official=True, task=task, get_result=lambda: None)
+        part = types.SimpleNamespace(user=types.SimpleNamespace(username='X', first_name='A', last_name='B'), submissions=[sub])
+        class Query:
+            def get(self, value): return contest
+            def filter_by(self, **kwargs): return self
+            def all(self): return [part]
+        class Session:
+            def query(self, *args): return Query()
+        class Context:
+            def __enter__(self): return Session()
+            def __exit__(self, *args): pass
+        db = types.ModuleType('cms.db')
+        db.SessionGen, db.Contest, db.Participation, db.Submission = Context, object, object, object
+        cms = types.ModuleType('cms')
+        with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, {'cms': cms, 'cms.db': db}):
+            path = Path(directory) / 'out.csv'
+            with self.assertRaisesRegex(ValueError, 'Pending'):
+                exporter.export(1, 1, path)
+            self.assertFalse(path.exists())
+            exporter.export(1, 1, path, allow_pending=True)
+            self.assertTrue(path.exists())

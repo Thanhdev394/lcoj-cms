@@ -16,16 +16,21 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
-MAX_BODY = 8 * 1024 * 1024
-MAX_IMAGE = 5 * 1024 * 1024
+MAX_IMAGE = 1024 * 1024
+MAX_BODY = 2 * 1024 * 1024
+EVIDENCE_LIMIT = 1024 * 1024 * 1024
+IMAGE_INTERVAL = 5.0
 
 
 class State:
-    def __init__(self, directory):
+    def __init__(self, directory, evidence_limit=EVIDENCE_LIMIT, image_interval=IMAGE_INTERVAL):
         self.evidence = Path(directory) / 'evidence'
         self.evidence.mkdir(parents=True, exist_ok=True)
         self.lock = threading.Lock()
         self.machines = {}
+        self.evidence_limit = evidence_limit
+        self.image_interval = image_interval
+        self.last_image = {}
         self.alerts = []
         self.events_path = Path(directory) / 'alerts.jsonl'
         if self.events_path.exists():
@@ -36,6 +41,25 @@ class State:
                     except json.JSONDecodeError:
                         continue
             self.alerts = self.alerts[-200:]
+
+    def save_image(self, filename, image, machine):
+        # Caller holds the lock, making rate limiting and rotation atomic.
+        now = time.monotonic()
+        if now - self.last_image.get(machine, float('-inf')) < self.image_interval:
+            return False
+        if len(image) > self.evidence_limit:
+            raise ValueError('Image exceeds evidence storage limit')
+        files = sorted((p for p in self.evidence.glob('*.jpg') if p.is_file()),
+                       key=lambda p: (p.stat().st_mtime_ns, p.name))
+        total = sum(p.stat().st_size for p in files)
+        for path in files:
+            if total + len(image) <= self.evidence_limit:
+                break
+            total -= path.stat().st_size
+            path.unlink()
+        (self.evidence / filename).write_bytes(image)
+        self.last_image[machine] = now
+        return True
 
 
 def text(value, limit=300):
@@ -96,6 +120,8 @@ def make_handler(state, token=None):
                     encoded = obj.get('screenshot_b64', '')
                     if not isinstance(encoded, str):
                         raise ValueError('Invalid image')
+                    if len(encoded) > 4 * ((MAX_IMAGE + 2) // 3):
+                        raise ValueError('Image too large')
                     image = base64.b64decode(encoded, validate=True) if encoded else b''
                     if image and (len(image) > MAX_IMAGE or not image.startswith(b'\xff\xd8\xff') or not image.endswith(b'\xff\xd9')):
                         raise ValueError('Invalid JPEG')
@@ -105,7 +131,9 @@ def make_handler(state, token=None):
                             'time': datetime.now(timezone.utc).isoformat()}
                     with state.lock:
                         if filename:
-                            (state.evidence / filename).write_bytes(image)
+                            if not state.save_image(filename, image, machine):
+                                self.json_reply(429, {'error': 'image rate limit exceeded'})
+                                return
                         with state.events_path.open('a', encoding='utf-8') as f:
                             f.write(json.dumps(item, ensure_ascii=True) + '\n')
                         state.alerts.append(item)
@@ -160,10 +188,14 @@ def main():
     parser.add_argument('--port', type=int, default=8891)
     parser.add_argument('--data-dir', default='/opt/cms-run/proctor-data')
     parser.add_argument('--token', default=None, help='Require X-Proctor-Token on all requests')
+    parser.add_argument('--evidence-limit-mb', type=int, default=1024)
+    parser.add_argument('--image-interval', type=float, default=IMAGE_INTERVAL)
     args = parser.parse_args()
+    if args.evidence_limit_mb < 1 or args.image_interval <= 0:
+        parser.error('Evidence limit and image interval must be positive')
     if args.token == '':
         parser.error('--token must not be empty')
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(State(args.data_dir), args.token))
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(State(args.data_dir, args.evidence_limit_mb * 1024 * 1024, args.image_interval), args.token))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

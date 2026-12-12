@@ -83,3 +83,50 @@ class ComponentsTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class AuditComponentsTest(unittest.TestCase):
+    def test_encodings_and_scores(self):
+        for encoding in ('utf-16-le', 'utf-16-be', 'utf-16', 'utf-8-sig'):
+            text = 'Tong diem: 7,25'
+            self.assertEqual(logs.decode_log(text.encode(encoding)), text)
+            self.assertEqual(str(logs.parse_log(text)[0]), '7.25')
+        for text, expected in [('Diem: 10/10', '10'), ('Diem: .5 diem (30%)', '0.5'),
+                               ('Test01: TLE\nTest02: WA\nTest03: RTE', '0'),
+                               ('Diem: 7.25\nNote: Compile error in example', '7.25')]:
+            self.assertEqual(str(logs.parse_log(text)[0]), expected)
+        self.assertTrue(logs.parse_log('  Compile error: bad')[1])
+
+    def test_evidence_limit_and_rate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = proctor.State(directory, evidence_limit=10, image_interval=10)
+            with state.lock:
+                self.assertTrue(state.save_image('a.jpg', b'123456', 'a'))
+                self.assertFalse(state.save_image('b.jpg', b'123456', 'a'))
+                self.assertTrue(state.save_image('c.jpg', b'abcdef', 'b'))
+            self.assertFalse((state.evidence / 'a.jpg').exists())
+            self.assertEqual((state.evidence / 'c.jpg').read_bytes(), b'abcdef')
+            self.assertEqual(proctor.MAX_IMAGE, 1024 * 1024)
+
+    def test_image_http_limit_and_rate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = proctor.State(directory)
+            server = ThreadingHTTPServer(('127.0.0.1', 0), proctor.make_handler(state))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            url = 'http://127.0.0.1:%d/api/alert' % server.server_port
+            def post(image):
+                data = json.dumps({'sbd': 'S', 'machine': 'M', 'screenshot_b64': base64.b64encode(image).decode()}).encode()
+                return urlopen(Request(url, data=data, headers={'Content-Type': 'application/json'}))
+            try:
+                with post(b'\xff\xd8\xffx\xff\xd9') as response:
+                    self.assertEqual(response.status, 200)
+                with self.assertRaises(HTTPError) as error:
+                    post(b'\xff\xd8\xffx\xff\xd9')
+                self.assertEqual(error.exception.code, 429)
+                with self.assertRaises(HTTPError) as error:
+                    post(b'\xff\xd8\xff' + b'x' * proctor.MAX_IMAGE + b'\xff\xd9')
+                self.assertEqual(error.exception.code, 400)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
